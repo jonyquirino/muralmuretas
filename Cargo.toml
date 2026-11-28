@@ -1,16 +1,15 @@
 [package]
-name = "cercas"
+name = "muralmuretas"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
 
 [dependencies]
-# 0.33 é a última versão do eframe que compila no Rust 1.91 (a 0.34+ exige 1.92+).
-# glow (OpenGL) em vez de wgpu: transparência no X11 funciona melhor.
 eframe = { version = "0.33", default-features = false, features = ["glow", "x11", "default_fonts"] }
 raw-window-handle = "0.6"
-# Mesma versão usada internamente pelo winit: não duplica a dependência.
-x11rb = "0.13"
+x11rb = { version = "0.13", features = ["shape"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
 
 [profile.release]
 strip = true
