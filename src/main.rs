@@ -3,6 +3,9 @@
 mod app;
 mod config;
 mod fence;
+mod icons;
+mod item;
+mod launcher;
 mod x11;
 
 use eframe::egui;

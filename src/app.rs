@@ -1,10 +1,11 @@
 //! Uma única janela transparente do tamanho da área de trabalho, presa ao
-//! desktop. Cada cerca é uma área do egui dentro dela, e a região de entrada
-//! (XShape) cobre só as muralmuretas: fora delas o clique vai para o desktop do Nemo.
+//! desktop. Cada mureta é uma área do egui dentro dela, e a região de entrada
+//! (XShape) cobre só as muretas: fora delas o clique vai para o desktop do Nemo.
 
 use std::collections::HashSet;
 use std::error::Error;
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use eframe::egui::{self, Order, Rect, ViewportCommand, vec2};
@@ -12,6 +13,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::config::Config;
 use crate::fence::{self, Action, Fence};
+use crate::icons::IconCache;
+use crate::item::Pick;
+use crate::launcher;
 use crate::x11::{DesktopWindow, Geometry};
 
 pub struct MuralMuretasApp {
@@ -23,6 +27,10 @@ pub struct MuralMuretasApp {
     was_focused: bool,
     /// Última região de entrada enviada ao X (pixels), para não repetir.
     input_region: Vec<[i32; 4]>,
+    /// Texturas dos ícones do tema.
+    icons: IconCache,
+    /// Seletor do zenity aberto: (id da mureta, resposta da thread).
+    picker: Option<(u64, Receiver<Vec<PathBuf>>)>,
 }
 
 impl MuralMuretasApp {
@@ -40,6 +48,8 @@ impl MuralMuretasApp {
             ready: false,
             was_focused: false,
             input_region: Vec::new(),
+            icons: IconCache::new(),
+            picker: None,
         }
     }
 
@@ -59,13 +69,13 @@ impl MuralMuretasApp {
         }
     }
 
-    /// Primeira vez com geometria confiável: cria a cerca padrão (se não houver)
-    /// e traz para dentro da tela muralmuretas que ficaram fora (ex.: monitor removido).
+    /// Primeira vez com geometria confiável: cria a mureta padrão (se não houver)
+    /// e traz para dentro da tela muretas que ficaram fora (ex.: monitor removido).
     fn on_ready(&mut self, bounds: Rect) {
         let mut changed = false;
         if self.config.fences.is_empty() {
             let rect = Rect::from_min_size(bounds.min + vec2(40.0, 40.0), fence::DEFAULT_SIZE);
-            self.config.fences.push(Fence::new(self.next_id(), "Cerca 1", rect));
+            self.config.fences.push(Fence::new(self.next_id(), "Mureta 1", rect));
             changed = true;
         }
         for fence in &mut self.config.fences {
@@ -83,12 +93,17 @@ impl MuralMuretasApp {
             Action::NewFence => {
                 let id = self.next_id();
                 let near = self.config.fences[index].rect();
-                let mut new = Fence::new(id, format!("Cerca {id}"), near.translate(vec2(24.0, 24.0)));
+                let mut new = Fence::new(id, format!("Mureta {id}"), near.translate(vec2(24.0, 24.0)));
                 new.clamp_to(bounds);
                 self.config.fences.push(new);
             }
             Action::Close => {
                 self.config.fences.remove(index);
+            }
+            Action::AddItems(pick) => {
+                let fence_id = self.config.fences[index].id;
+                self.start_picker(fence_id, pick);
+                return; // salva quando o seletor responder
             }
             Action::Quit => {
                 ctx.send_viewport_cmd(ViewportCommand::Close); // on_exit salva
@@ -99,7 +114,39 @@ impl MuralMuretasApp {
         ctx.request_repaint();
     }
 
-    /// Clicar no desktop (fora das muralmuretas) tira o foco da janela:
+    /// Abre o zenity em outra thread (um seletor por vez).
+    fn start_picker(&mut self, fence_id: u64, pick: Pick) {
+        if self.picker.is_some() {
+            return;
+        }
+        self.picker = Some((fence_id, launcher::pick_paths(pick)));
+    }
+
+    /// Confere se o seletor respondeu; enquanto não, repinta de vez em quando.
+    fn poll_picker(&mut self, ctx: &egui::Context) {
+        let Some((fence_id, rx)) = &self.picker else { return };
+        let paths = match rx.try_recv() {
+            Ok(paths) => paths,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(200));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => Vec::new(),
+        };
+        let fence_id = *fence_id;
+        self.picker = None;
+
+        // A mureta pode ter sido fechada enquanto o seletor estava aberto.
+        let Some(fence) = self.config.fences.iter_mut().find(|f| f.id == fence_id) else {
+            return;
+        };
+        if fence.add_paths(paths) {
+            self.save();
+            ctx.request_repaint();
+        }
+    }
+
+    /// Clicar no desktop (fora das muretas) tira o foco da janela:
     /// fecha menus abertos e confirma renomeações pendentes.
     fn handle_focus_loss(&mut self, ctx: &egui::Context) {
         let focused = ctx.input(|i| i.focused);
@@ -117,7 +164,7 @@ impl MuralMuretasApp {
         self.was_focused = focused;
     }
 
-    /// Região de entrada = muralmuretas + menus/tooltips abertos.
+    /// Região de entrada = muretas + menus/tooltips abertos.
     fn update_input_region(&mut self, ctx: &egui::Context, bounds: Rect) {
         let Some(x11) = &self.x11 else { return };
         let offset = bounds.min.to_vec2();
@@ -183,10 +230,13 @@ impl eframe::App for MuralMuretasApp {
             self.on_ready(bounds);
         }
 
+        self.icons.begin_frame();
+        self.poll_picker(ctx);
+
         let can_close = self.config.fences.len() > 1;
         let mut pending = None;
         for (index, fence) in self.config.fences.iter_mut().enumerate() {
-            let action = fence.show(ctx, bounds, can_close);
+            let action = fence.show(ctx, bounds, can_close, &mut self.icons);
             if action != Action::None {
                 pending = Some((index, action));
             }

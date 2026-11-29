@@ -10,6 +10,9 @@ raw-window-handle = "0.6"
 x11rb = { version = "0.13", features = ["shape"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
+freedesktop-desktop-entry = "0.7"
+freedesktop-icons = "0.4"
+resvg = "0.45"
 
 [profile.release]
 strip = true
