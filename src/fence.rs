@@ -80,6 +80,8 @@ pub enum Action {
     StartDrag(u64),
     /// O item arrastado foi solto aqui: seção e posição de inserção.
     DropItem { section: usize, index: usize },
+    /// Easter Egg: mureta com data/hora e uma frase sorteada.
+    SecretFence,
 }
 
 /// Pedido feito no menu (ou com o mouse) sobre um item.
@@ -663,6 +665,10 @@ impl Fence {
         }
         if ui.add_enabled(can_close, Button::new("Fechar mureta")).clicked() {
             self.ask_close();
+            ui.close();
+        }
+        if ui.button("Super Secret Settings").clicked() {
+            *action = Action::SecretFence;
             ui.close();
         }
         ui.separator();

@@ -13,6 +13,7 @@ toml = "0.9"
 freedesktop-desktop-entry = "0.7"
 freedesktop-icons = "0.4"
 resvg = "0.45"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [profile.release]
 strip = true

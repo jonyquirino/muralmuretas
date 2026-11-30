@@ -148,3 +148,40 @@ fn exec_quote(path: &Path) -> String {
     };
     quoted.replace('\\', "\\\\").replace('%', "%%")
 }
+
+// ---------------------------------------------------------------------------
+// Cores no TOML
+// ---------------------------------------------------------------------------
+
+/// `Color32` <-> "#RRGGBBAA" (sem pré-multiplicar, fácil de editar à mão).
+/// Também aceita "#RRGGBB" (opaco). Usado pelas muretas e pelas notas.
+pub mod hex_color {
+    use eframe::egui::Color32;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(color: &Color32, s: S) -> Result<S::Ok, S::Error> {
+        let [r, g, b, a] = color.to_srgba_unmultiplied();
+        s.serialize_str(&format!("#{r:02x}{g:02x}{b:02x}{a:02x}"))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Color32, D::Error> {
+        let text = String::deserialize(d)?;
+        parse(&text).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "cor inválida \"{text}\" (use #RRGGBB ou #RRGGBBAA)"
+            ))
+        })
+    }
+
+    fn parse(text: &str) -> Option<Color32> {
+        let hex = text.trim().strip_prefix('#')?;
+        let byte = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
+        let (r, g, b) = (byte(0)?, byte(2)?, byte(4)?);
+        let a = match hex.len() {
+            6 => 255,
+            8 => byte(6)?,
+            _ => return None,
+        };
+        Some(Color32::from_rgba_unmultiplied(r, g, b, a))
+    }
+}

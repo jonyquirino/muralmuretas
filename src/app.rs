@@ -17,10 +17,10 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::fence::{self, ACCENT, Action, Fence};
 use crate::icons::IconCache;
-use crate::item::Pick;
+use crate::item::{Item, Note, Pick};
 use crate::launcher;
 use crate::x11::{DesktopWindow, Geometry};
 
@@ -47,6 +47,7 @@ impl MuralMuretasApp {
     pub fn new(cc: &eframe::CreationContext<'_>, work_area: Geometry) -> Self {
         apply_theme(&cc.egui_ctx);
 
+        config::ensure_moral();
         let config_path = Config::path();
         let mut config = config_path.as_deref().map(Config::load).unwrap_or_default();
         fix_duplicate_ids(&mut config.fences);
@@ -105,6 +106,19 @@ impl MuralMuretasApp {
         match action {
             Action::None => return,
             Action::Changed => {}
+            Action::SecretFence => {
+                let id = self.next_id();
+                let near = self.config.fences[index].rect();
+                let title = chrono::Local::now().format("%d/%m/%Y %H:%M:%S").to_string();
+                let mut new = Fence::new(id, title, near.translate(vec2(24.0, 24.0)));
+                new.clamp_to(bounds);
+                new.items.push(Item::from_note(Note {
+                    text: config::random_moral(),
+                    background: ACCENT,
+                    ..Note::default()
+                }));
+                self.config.fences.push(new);
+            }
             Action::NewFence => {
                 let id = self.next_id();
                 let near = self.config.fences[index].rect();

@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::fence::Fence;
 
+use std::io::Write as _;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Config {
     /// Cada cerca vira uma tabela `[[fence]]` no TOML.
@@ -184,4 +187,52 @@ pub mod hex_color {
         };
         Some(Color32::from_rgba_unmultiplied(r, g, b, a))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Frases do Easter Egg (moral.txt)
+// ---------------------------------------------------------------------------
+
+const DEFAULT_MORAL: &str = include_str!("../moral.txt");
+
+fn moral_path() -> Option<PathBuf> {
+    Some(config_dir()?.join("muralmuretas").join("moral.txt"))
+}
+
+/// Grava o `moral.txt` padrão se ainda não existir (não sobrescreve edições).
+pub fn ensure_moral() {
+    let Some(path) = moral_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut f) => {
+            if let Err(e) = f.write_all(DEFAULT_MORAL.as_bytes()) {
+                eprintln!("muralmuretas: não consegui gravar {}: {e}", path.display());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => eprintln!("muralmuretas: não consegui criar {}: {e}", path.display()),
+    }
+}
+
+/// Frase sorteada de `~/.config/muralmuretas/moral.txt` (ou do padrão embutido).
+pub fn random_moral() -> String {
+    ensure_moral();
+    let user = moral_path().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default();
+    let pick = |text: &str| -> Vec<String> {
+        text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
+    };
+    let mut lines = pick(&user);
+    if lines.is_empty() {
+        lines = pick(DEFAULT_MORAL);
+    }
+    if lines.is_empty() {
+        return "…".to_owned();
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    lines.swap_remove(nanos as usize % lines.len())
 }

@@ -1,28 +1,34 @@
-//! Uma mureta: retângulo translúcido com barra de título e uma grade de itens.
+//! Uma mureta: retângulo translúcido com barra de título e itens, numa grade
+//! simples ou dividida em seções (colunas estilo Kanban).
 //! Título: arrastar move, duplo clique renomeia. Bordas e cantos redimensionam.
 //! Botão direito abre o menu; "+" e "×" aparecem ao passar o mouse.
-//! Itens: clique abre/executa; botão direito mostra as opções do item.
-//! Janelas próprias: "Novo/Editar comando" e "Aparência / Cores".
+//! Itens: clique abre/executa; arrastar move (entre seções e entre muretas);
+//! botão direito mostra as opções. Notas: duplo clique edita.
+//! Janelas próprias: "Novo/Editar comando", "Nova/Editar nota" e "Aparência / Cores".
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use eframe::egui::color_picker::{Alpha, color_edit_button_srgba};
 use eframe::egui::scroll_area::ScrollSource;
-use eframe::egui::text::LayoutJob;
+use eframe::egui::text::{Galley, LayoutJob};
 use eframe::egui::{
     self, Align, Align2, Area, Button, Color32, CornerRadius, CursorIcon, FontId, Grid, Id, Key,
-    Layout, Order, Pos2, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind,
+    Layout, Order, Painter, Pos2, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind,
     TextEdit, TextStyle, Ui, UiBuilder, Vec2, Window, pos2, vec2,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::config;
 use crate::icons::IconCache;
-use crate::item::{CustomCommand, Item, Pick, Target};
+use crate::item::{CustomCommand, Item, Note, Pick, Target};
 use crate::launcher;
 
 pub const MIN_SIZE: Vec2 = vec2(160.0, 90.0);
 pub const DEFAULT_SIZE: Vec2 = vec2(320.0, 220.0);
+
+/// Cor de destaque da identidade visual (#ffb3ae).
+pub const ACCENT: Color32 = Color32::from_rgb(255, 179, 174);
 
 const TITLE_H: f32 = 28.0;
 const EDGE: f32 = 6.0; // espessura das bordas de redimensionamento
@@ -37,8 +43,14 @@ const GAP: f32 = 4.0;
 const ICON: f32 = 40.0; // lado do ícone, em pontos
 const LABEL_SIZE: f32 = 12.0;
 
-/// Destaque da mureta que vai receber os arquivos arrastados.
-const DROP: Color32 = Color32::from_rgb(90, 170, 255);
+// Seções e notas
+const SECTION_H: f32 = 22.0; // cabeçalho de cada seção
+const SECTION_GAP: f32 = 6.0; // espaço entre colunas
+const NOTE_PAD: f32 = 6.0;
+const NOTE_SIZE: f32 = 13.0;
+const NOTE_MIN_H: f32 = 28.0;
+const NOTE_MAX_ROWS: usize = 14;
+const NOTE_EDIT_W: f32 = 300.0;
 
 /// Zonas de redimensionamento (hx, hy): -1 = esquerda/topo, 1 = direita/baixo.
 /// Os cantos vêm por último para ficarem por cima das bordas.
@@ -57,27 +69,74 @@ const ZONES: [(i8, i8); 8] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     None,
-    /// Posição, tamanho, título, cores ou itens mudaram: salvar.
+    /// Posição, tamanho, título, cores, seções ou itens mudaram: salvar.
     Changed,
     NewFence,
     Close,
     Quit,
     /// Abrir o seletor para adicionar itens nesta mureta.
     AddItems(Pick),
+    /// Começou a arrastar o item com este `uid`.
+    StartDrag(u64),
+    /// O item arrastado foi solto aqui: seção e posição de inserção.
+    DropItem { section: usize, index: usize },
+    /// Easter Egg: mureta com data/hora e uma frase sorteada.
+    SecretFence,
 }
 
-/// Pedido feito no menu de um item.
+/// Pedido feito no menu (ou com o mouse) sobre um item.
 enum ItemRequest {
+    Remove(u64),
+    EditCommand(u64),
+    EditNote(u64),
+    StartDrag(u64),
+}
+
+/// Pedido feito no cabeçalho de uma seção.
+enum SectionRequest {
+    Rename(usize),
+    AddNote(usize),
+    MoveLeft(usize),
+    MoveRight(usize),
     Remove(usize),
-    Edit(usize),
+    /// Renomeação confirmada (salvar).
+    Renamed,
 }
 
 /// Comando em edição na janela "Novo/Editar comando".
 #[derive(Default)]
 struct CommandDraft {
-    /// `Some(i)`: editando o item `i`. `None`: comando novo.
-    editing: Option<usize>,
+    /// `Some(uid)`: editando esse item. `None`: comando novo.
+    editing: Option<u64>,
+    /// Seção que recebe o comando novo.
+    section: usize,
     command: CustomCommand,
+}
+
+/// Nota em edição na janela "Nova/Editar nota".
+#[derive(Default)]
+struct NoteDraft {
+    editing: Option<u64>,
+    section: usize,
+    note: Note,
+}
+
+/// Coluna interna da mureta, com título próprio.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Section {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<Item>,
+}
+
+/// Resultado do desenho de uma lista de itens.
+struct ListOutput {
+    request: Option<ItemRequest>,
+    /// Retângulo de cada item (coordenadas da janela) e se é nota.
+    cells: Vec<(Rect, bool)>,
+    /// Parte visível da lista (dentro da rolagem).
+    clip: Rect,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -90,14 +149,17 @@ pub struct Fence {
     pub width: f32,
     pub height: f32,
     /// Cores em "#RRGGBBAA". Configs antigas, sem esses campos, usam o padrão.
-    #[serde(default = "default_background", with = "hex_color")]
+    #[serde(default = "default_background", with = "crate::config::hex_color")]
     pub background: Color32,
-    #[serde(default = "default_border", with = "hex_color")]
+    #[serde(default = "default_border", with = "crate::config::hex_color")]
     pub border: Color32,
-    /// Atalhos, pastas, arquivos e comandos, na ordem da grade.
-    /// Fica por último para o TOML sair como `[[fence.items]]`.
+    /// Itens da grade simples (mureta sem seções), na ordem da grade.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<Item>,
+    /// Seções internas (Kanban). Vazio = grade simples com `items`.
+    /// No TOML: `[[fence.section]]` com `[[fence.section.items]]`.
+    #[serde(default, rename = "section", skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<Section>,
 
     /// Retângulo no início do arrasto/redimensionamento atual.
     #[serde(skip)]
@@ -105,15 +167,27 @@ pub struct Fence {
     /// Texto em edição enquanto renomeia.
     #[serde(skip)]
     rename: Option<String>,
+    /// Seção sendo renomeada e o texto em edição.
+    #[serde(skip)]
+    section_rename: Option<(usize, String)>,
     /// Mostrando "Fechar? Sim/Não" no título.
     #[serde(skip)]
     confirm_close: bool,
     /// Janela de comando aberta.
     #[serde(skip)]
     command_draft: Option<CommandDraft>,
+    /// Janela de nota aberta.
+    #[serde(skip)]
+    note_draft: Option<NoteDraft>,
     /// Janela de cores aberta.
     #[serde(skip)]
     appearance_open: bool,
+    /// Seção que recebe os itens de "Adicionar…" (a última clicada com o botão direito).
+    #[serde(skip)]
+    target_section: usize,
+    /// Colunas do último frame, em coordenadas absolutas (para saber onde soltar).
+    #[serde(skip)]
+    section_rects: Vec<Rect>,
 }
 
 impl Fence {
@@ -128,11 +202,16 @@ impl Fence {
             background: default_background(),
             border: default_border(),
             items: Vec::new(),
+            sections: Vec::new(),
             drag_start: None,
             rename: None,
+            section_rename: None,
             confirm_close: false,
             command_draft: None,
+            note_draft: None,
             appearance_open: false,
+            target_section: 0,
+            section_rects: Vec::new(),
         };
         fence.set_rect(rect);
         fence
@@ -160,20 +239,162 @@ impl Fence {
         self.rect() != old
     }
 
-    /// Adiciona caminhos, ignorando os que já estão na mureta.
-    /// Retorna `true` se algum entrou.
-    pub fn add_paths(&mut self, paths: Vec<PathBuf>) -> bool {
-        let before = self.items.len();
-        for path in paths {
-            if !self.items.iter().any(|item| !item.is_command() && item.path == path) {
-                self.items.push(Item::new(path));
-            }
-        }
-        self.items.len() != before
+    // -----------------------------------------------------------------------
+    // Listas de itens (grade simples ou seções)
+    // -----------------------------------------------------------------------
+
+    fn section_count(&self) -> usize {
+        self.sections.len().max(1)
     }
 
-    /// Aplica o nome em edição, se houver. Retorna `true` se o título mudou.
+    fn list(&self, section: usize) -> &[Item] {
+        if self.sections.is_empty() {
+            &self.items
+        } else {
+            self.sections.get(section).map_or(&[][..], |s| s.items.as_slice())
+        }
+    }
+
+    /// Lista da seção (índice fora do intervalo vai para a última).
+    fn list_mut(&mut self, section: usize) -> &mut Vec<Item> {
+        if self.sections.is_empty() {
+            &mut self.items
+        } else {
+            let last = self.sections.len() - 1;
+            &mut self.sections[section.min(last)].items
+        }
+    }
+
+    fn all_items(&self) -> impl Iterator<Item = &Item> {
+        self.items
+            .iter()
+            .chain(self.sections.iter().flat_map(|s| s.items.iter()))
+    }
+
+    /// (seção, posição) do item com esse `uid`.
+    pub fn find(&self, uid: u64) -> Option<(usize, usize)> {
+        (0..self.section_count()).find_map(|s| {
+            self.list(s)
+                .iter()
+                .position(|item| item.uid() == uid)
+                .map(|i| (s, i))
+        })
+    }
+
+    fn find_item(&self, uid: u64) -> Option<&Item> {
+        self.all_items().find(|item| item.uid() == uid)
+    }
+
+    fn item_mut(&mut self, uid: u64) -> Option<&mut Item> {
+        let (s, i) = self.find(uid)?;
+        self.list_mut(s).get_mut(i)
+    }
+
+    /// Tira o item da mureta (para remover ou mover).
+    pub fn take_item(&mut self, uid: u64) -> Option<Item> {
+        let (s, i) = self.find(uid)?;
+        Some(self.list_mut(s).remove(i))
+    }
+
+    /// Insere na seção, na posição dada (limitada ao tamanho da lista).
+    pub fn insert_item(&mut self, section: usize, index: usize, item: Item) {
+        let list = self.list_mut(section);
+        let index = index.min(list.len());
+        list.insert(index, item);
+    }
+
+    /// Texto curto para mostrar junto ao ponteiro enquanto o item é arrastado.
+    pub fn item_label(&self, uid: u64) -> Option<String> {
+        let item = self.find_item(uid)?;
+        Some(match &item.note {
+            Some(note) => short(&note.text, 40),
+            None => short(&item.info().name, 40),
+        })
+    }
+
+    /// Seção sob a posição (coordenadas absolutas), pelo último frame desenhado.
+    fn section_at(&self, pos: Pos2) -> Option<usize> {
+        self.section_rects.iter().position(|r| r.contains(pos))
+    }
+
+    /// Adiciona caminhos, ignorando os que já estão na mureta. `at` (absoluto)
+    /// escolhe a seção; sem ele, vai para a última seção clicada.
+    /// Retorna `true` se algum entrou.
+    pub fn add_paths(&mut self, paths: Vec<PathBuf>, at: Option<Pos2>) -> bool {
+        let section = at
+            .and_then(|p| self.section_at(p))
+            .unwrap_or(self.target_section);
+        let mut added = false;
+        for path in paths {
+            let exists = self
+                .all_items()
+                .any(|item| !item.is_command() && !item.is_note() && item.path == path);
+            if !exists {
+                self.list_mut(section).push(Item::new(path));
+                added = true;
+            }
+        }
+        added
+    }
+
+    fn split_into_sections(&mut self) {
+        if !self.sections.is_empty() {
+            return;
+        }
+        let items = std::mem::take(&mut self.items);
+        self.sections.push(Section { title: "Seção 1".into(), items });
+        self.sections.push(Section { title: "Seção 2".into(), items: Vec::new() });
+    }
+
+    fn push_section(&mut self) {
+        if self.sections.is_empty() {
+            self.split_into_sections();
+            return;
+        }
+        let title = format!("Seção {}", self.sections.len() + 1);
+        self.sections.push(Section { title, items: Vec::new() });
+    }
+
+    /// Volta a ser grade simples, com todos os itens na ordem das colunas.
+    fn merge_sections(&mut self) {
+        self.section_rename = None;
+        for section in std::mem::take(&mut self.sections) {
+            self.items.extend(section.items);
+        }
+    }
+
+    /// Remove a seção; os itens dela vão para a vizinha da esquerda (ou a
+    /// primeira). Sobrando uma só, volta a ser grade simples.
+    fn remove_section(&mut self, s: usize) -> bool {
+        if s >= self.sections.len() {
+            return false;
+        }
+        self.section_rename = None;
+        let removed = self.sections.remove(s);
+        if self.sections.is_empty() {
+            self.items.extend(removed.items);
+            return true;
+        }
+        let to = s.saturating_sub(1);
+        self.sections[to].items.extend(removed.items);
+        if self.sections.len() == 1 {
+            self.merge_sections();
+        }
+        true
+    }
+
+    // -----------------------------------------------------------------------
+    // Renomear e fechar
+    // -----------------------------------------------------------------------
+
+    /// Aplica renomeações pendentes (título e seção). Retorna `true` se algo mudou.
     pub fn commit_rename(&mut self) -> bool {
+        let title = self.commit_title_rename();
+        let section = self.commit_section_rename();
+        title || section
+    }
+
+    fn commit_title_rename(&mut self) -> bool {
         let Some(text) = self.rename.take() else { return false };
         let text = text.trim();
         if text.is_empty() || text == self.title {
@@ -183,8 +404,21 @@ impl Fence {
         true
     }
 
+    fn commit_section_rename(&mut self) -> bool {
+        let Some((s, text)) = self.section_rename.take() else { return false };
+        let text = text.trim().to_owned();
+        match self.sections.get_mut(s) {
+            Some(section) if section.title != text => {
+                section.title = text;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn start_rename(&mut self) {
         self.confirm_close = false;
+        self.section_rename = None;
         self.rename = Some(self.title.clone());
     }
 
@@ -193,14 +427,20 @@ impl Fence {
         self.confirm_close = true;
     }
 
+    // -----------------------------------------------------------------------
+    // Desenho
+    // -----------------------------------------------------------------------
+
     /// Desenha a mureta. `bounds` = área da janela em coordenadas absolutas.
-    /// `drop_hover`: há arquivos sendo arrastados sobre esta mureta.
+    /// `drop_hover`: há arquivos do Nemo sendo arrastados sobre esta mureta.
+    /// `dragging`: `uid` do item sendo arrastado (de qualquer mureta).
     pub fn show(
         &mut self,
         ctx: &egui::Context,
         bounds: Rect,
         can_close: bool,
         drop_hover: bool,
+        dragging: Option<u64>,
         icons: &mut IconCache,
     ) -> Action {
         let id = Id::new(("cerca", self.id));
@@ -209,10 +449,13 @@ impl Fence {
             .fixed_pos(local.min)
             .constrain(false)
             .fade_in(false)
-            .show(ctx, |ui| self.ui(ui, id, bounds, can_close, drop_hover, icons))
+            .show(ctx, |ui| {
+                self.ui(ui, id, bounds, can_close, drop_hover, dragging, icons)
+            })
             .inner
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ui(
         &mut self,
         ui: &mut Ui,
@@ -220,6 +463,7 @@ impl Fence {
         bounds: Rect,
         can_close: bool,
         drop_hover: bool,
+        dragging: Option<u64>,
         icons: &mut IconCache,
     ) -> Action {
         let offset = bounds.min.to_vec2();
@@ -239,6 +483,12 @@ impl Fence {
         if title.double_clicked() {
             self.start_rename();
         }
+        // Botão direito no corpo: "Adicionar…" vai para a seção clicada.
+        if body.secondary_clicked() {
+            if let Some(p) = ui.ctx().pointer_interact_pos() {
+                self.target_section = self.section_at(p + offset).unwrap_or(0);
+            }
+        }
 
         for (i, (hx, hy)) in ZONES.into_iter().enumerate() {
             let zone = ui.interact(zone_rect(rect, hx, hy), id.with(("borda", i)), Sense::drag());
@@ -255,7 +505,7 @@ impl Fence {
         let title_rect = title_bar(rect);
         let hovered = ui.rect_contains_pointer(rect) || self.drag_start.is_some();
         let line = Stroke::new(1.0, if hovered { brighten(self.border) } else { self.border });
-        let outline = if drop_hover { Stroke::new(2.0, DROP) } else { line };
+        let outline = if drop_hover { Stroke::new(2.0, ACCENT) } else { line };
         let painter = ui.painter();
         painter.rect(
             rect,
@@ -271,13 +521,14 @@ impl Fence {
         );
         painter.hline(rect.x_range(), title_rect.bottom(), line);
 
-        // 3) Itens (por cima do corpo, com rolagem se não couberem).
-        if self.items_area(ui, id, items_rect(rect), icons) {
-            action = Action::Changed;
+        // 3) Itens / seções (por cima do corpo, com rolagem se não couberem).
+        let content = self.content(ui, id, items_rect(rect), offset, dragging, icons);
+        if content != Action::None {
+            action = content;
         }
         if drop_hover {
             ui.painter()
-                .rect_filled(rect, CornerRadius::same(RADIUS), DROP.gamma_multiply(0.15));
+                .rect_filled(rect, CornerRadius::same(RADIUS), ACCENT.gamma_multiply(0.15));
         }
 
         // 4) Título: texto, campo de renomear ou confirmação de fechar.
@@ -322,9 +573,12 @@ impl Fence {
         body.context_menu(|ui| self.menu(ui, can_close, &mut action));
         title.context_menu(|ui| self.menu(ui, can_close, &mut action));
 
-        // 7) Janelas de comando e de cores (ao lado da mureta).
+        // 7) Janelas de comando, nota e cores (ao lado da mureta).
         let anchor = rect.right_top() + vec2(8.0, 0.0);
         if self.command_window(ui.ctx(), id, anchor) && action == Action::None {
+            action = Action::Changed;
+        }
+        if self.note_window(ui.ctx(), id, anchor) && action == Action::None {
             action = Action::Changed;
         }
         if self.appearance_window(ui.ctx(), id, anchor) && action == Action::None {
@@ -364,8 +618,37 @@ impl Fence {
             ui.close();
         }
         if ui.button("Adicionar comando…").clicked() {
-            self.command_draft = Some(CommandDraft::default());
+            self.command_draft = Some(CommandDraft {
+                section: self.target_section,
+                ..Default::default()
+            });
             ui.close();
+        }
+        if ui.button("Adicionar nota…").clicked() {
+            self.note_draft = Some(NoteDraft {
+                section: self.target_section,
+                ..Default::default()
+            });
+            ui.close();
+        }
+        ui.separator();
+        if self.sections.is_empty() {
+            if ui.button("Dividir em seções").clicked() {
+                self.split_into_sections();
+                *action = Action::Changed;
+                ui.close();
+            }
+        } else {
+            if ui.button("Adicionar seção").clicked() {
+                self.push_section();
+                *action = Action::Changed;
+                ui.close();
+            }
+            if ui.button("Juntar seções (grade simples)").clicked() {
+                self.merge_sections();
+                *action = Action::Changed;
+                ui.close();
+            }
         }
         ui.separator();
         if ui.button("Renomear").clicked() {
@@ -409,7 +692,7 @@ impl Fence {
                 self.rename = None;
                 return false;
             }
-            return self.commit_rename();
+            return self.commit_title_rename();
         }
         if !resp.has_focus() {
             resp.request_focus();
@@ -440,6 +723,296 @@ impl Fence {
         }
         result
     }
+
+    // -----------------------------------------------------------------------
+    // Conteúdo: colunas, listas e arrastar/soltar
+    // -----------------------------------------------------------------------
+
+    /// Desenha as colunas (ou a grade simples) e trata arrastar/soltar.
+    fn content(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        area: Rect,
+        offset: Vec2,
+        dragging: Option<u64>,
+        icons: &mut IconCache,
+    ) -> Action {
+        let sectioned = !self.sections.is_empty();
+        let n = self.section_count();
+        let col_w = ((area.width() - SECTION_GAP * (n - 1) as f32) / n as f32).max(1.0);
+
+        // (coluna, parte visível da lista, células) em coordenadas da janela
+        let mut columns = Vec::with_capacity(n);
+        let mut item_request = None;
+        let mut section_request = None;
+
+        for s in 0..n {
+            let col = Rect::from_min_size(
+                pos2(area.left() + s as f32 * (col_w + SECTION_GAP), area.top()),
+                vec2(col_w, area.height()),
+            );
+            let list_rect = if sectioned {
+                ui.painter()
+                    .rect_filled(col, CornerRadius::same(4), Color32::from_white_alpha(10));
+                let header = Rect::from_min_size(col.min, vec2(col.width(), SECTION_H));
+                if let Some(r) = self.section_header(ui, id, s, header) {
+                    section_request = Some(r);
+                }
+                Rect::from_min_max(
+                    pos2(col.left() + 4.0, header.bottom() + 4.0),
+                    pos2(col.right() - 4.0, col.bottom() - 4.0),
+                )
+            } else {
+                col
+            };
+            let out = self.list_ui(ui, id, s, list_rect, dragging, icons);
+            if out.request.is_some() {
+                item_request = out.request;
+            }
+            columns.push((col, list_rect.intersect(out.clip), out.cells));
+        }
+        self.section_rects = columns.iter().map(|(col, _, _)| col.translate(offset)).collect();
+
+        let mut action = Action::None;
+        if let Some(req) = item_request {
+            action = self.apply_item_request(req);
+        }
+        if let Some(req) = section_request {
+            if self.apply_section_request(req) && action == Action::None {
+                action = Action::Changed;
+            }
+        }
+
+        // Item sendo arrastado (desta ou de outra mureta): onde ele cairia?
+        if dragging.is_some() {
+            let fence_rect = self.rect().translate(-offset);
+            let pointer = ui.ctx().input(|i| i.pointer.latest_pos());
+            if let Some(p) = pointer.filter(|p| fence_rect.contains(*p)) {
+                let s = columns
+                    .iter()
+                    .position(|(col, _, _)| p.x <= col.right())
+                    .unwrap_or(columns.len() - 1);
+                let (col, visible, cells) = &columns[s];
+                ui.painter().rect_stroke(
+                    *col,
+                    CornerRadius::same(4),
+                    Stroke::new(1.5, ACCENT),
+                    StrokeKind::Inside,
+                );
+                let index = insertion_index(cells, p);
+                paint_drop_marker(&ui.painter_at(*visible), cells, index);
+                if ui.ctx().input(|i| i.pointer.any_released()) {
+                    action = Action::DropItem { section: s, index };
+                }
+            }
+        }
+
+        action
+    }
+
+    /// Cabeçalho de uma seção: título, contagem, renomear e menu.
+    fn section_header(&mut self, ui: &mut Ui, id: Id, s: usize, rect: Rect) -> Option<SectionRequest> {
+        let n = self.sections.len();
+        let resp = ui.interact(rect, id.with(("secao", s)), Sense::click());
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 },
+            Color32::from_black_alpha(60),
+        );
+        if resp.secondary_clicked() {
+            self.target_section = s;
+        }
+
+        let mut request = None;
+        if let Some((_, text)) = self.section_rename.as_mut().filter(|(i, _)| *i == s) {
+            let edit = TextEdit::singleline(text).font(FontId::proportional(12.0));
+            let r = ui.put(rect.shrink2(vec2(4.0, 2.0)), edit);
+            if r.lost_focus() {
+                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    self.section_rename = None;
+                } else if self.commit_section_rename() {
+                    request = Some(SectionRequest::Renamed);
+                }
+            } else if !r.has_focus() {
+                r.request_focus();
+            }
+        } else {
+            let painter = ui.painter_at(rect.shrink2(vec2(6.0, 0.0)));
+            let title = self.sections.get(s).map_or("", |sec| sec.title.as_str());
+            let (text, color) = if title.trim().is_empty() {
+                ("Sem título", Color32::from_white_alpha(120))
+            } else {
+                (title, Color32::from_white_alpha(230))
+            };
+            painter.text(
+                pos2(rect.left() + 6.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                text,
+                FontId::proportional(12.0),
+                color,
+            );
+            painter.text(
+                pos2(rect.right() - 6.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                self.list(s).len().to_string(),
+                FontId::proportional(11.0),
+                Color32::from_white_alpha(110),
+            );
+            if resp.double_clicked() {
+                request = Some(SectionRequest::Rename(s));
+            }
+        }
+
+        resp.context_menu(|ui| {
+            if ui.button("Renomear seção").clicked() {
+                request = Some(SectionRequest::Rename(s));
+                ui.close();
+            }
+            if ui.button("Adicionar nota aqui…").clicked() {
+                request = Some(SectionRequest::AddNote(s));
+                ui.close();
+            }
+            ui.separator();
+            if ui.add_enabled(s > 0, Button::new("Mover para a esquerda")).clicked() {
+                request = Some(SectionRequest::MoveLeft(s));
+                ui.close();
+            }
+            if ui.add_enabled(s + 1 < n, Button::new("Mover para a direita")).clicked() {
+                request = Some(SectionRequest::MoveRight(s));
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .button("Remover seção")
+                .on_hover_text("Os itens vão para a seção vizinha")
+                .clicked()
+            {
+                request = Some(SectionRequest::Remove(s));
+                ui.close();
+            }
+        });
+        request
+    }
+
+    /// Retorna `true` se a estrutura mudou (salvar).
+    fn apply_section_request(&mut self, req: SectionRequest) -> bool {
+        let len = self.sections.len();
+        match req {
+            SectionRequest::Rename(s) => {
+                if let Some(section) = self.sections.get(s) {
+                    let title = section.title.clone();
+                    self.rename = None;
+                    self.section_rename = Some((s, title));
+                }
+                false
+            }
+            SectionRequest::AddNote(s) => {
+                self.note_draft = Some(NoteDraft { section: s, ..Default::default() });
+                false
+            }
+            SectionRequest::MoveLeft(s) if s > 0 && s < len => {
+                self.section_rename = None;
+                self.sections.swap(s, s - 1);
+                true
+            }
+            SectionRequest::MoveRight(s) if s + 1 < len => {
+                self.section_rename = None;
+                self.sections.swap(s, s + 1);
+                true
+            }
+            SectionRequest::Remove(s) => self.remove_section(s),
+            SectionRequest::Renamed => true,
+            _ => false,
+        }
+    }
+
+    fn apply_item_request(&mut self, req: ItemRequest) -> Action {
+        match req {
+            ItemRequest::StartDrag(uid) => Action::StartDrag(uid),
+            ItemRequest::Remove(uid) => {
+                if self.command_draft.as_ref().is_some_and(|d| d.editing == Some(uid)) {
+                    self.command_draft = None;
+                }
+                if self.note_draft.as_ref().is_some_and(|d| d.editing == Some(uid)) {
+                    self.note_draft = None;
+                }
+                if self.take_item(uid).is_some() { Action::Changed } else { Action::None }
+            }
+            ItemRequest::EditCommand(uid) => {
+                let (section, _) = self.find(uid).unwrap_or_default();
+                if let Some(command) = self.find_item(uid).and_then(Item::custom) {
+                    self.command_draft = Some(CommandDraft {
+                        editing: Some(uid),
+                        section,
+                        command,
+                    });
+                }
+                Action::None
+            }
+            ItemRequest::EditNote(uid) => {
+                let (section, _) = self.find(uid).unwrap_or_default();
+                if let Some(note) = self.find_item(uid).and_then(|item| item.note.clone()) {
+                    self.note_draft = Some(NoteDraft {
+                        editing: Some(uid),
+                        section,
+                        note,
+                    });
+                }
+                Action::None
+            }
+        }
+    }
+
+    /// Uma lista (grade simples ou coluna), com rolagem própria.
+    fn list_ui(
+        &self,
+        ui: &mut Ui,
+        id: Id,
+        s: usize,
+        area: Rect,
+        dragging: Option<u64>,
+        icons: &mut IconCache,
+    ) -> ListOutput {
+        let items = self.list(s);
+        let mut out = ListOutput {
+            request: None,
+            cells: Vec::new(),
+            clip: area,
+        };
+        if items.is_empty() {
+            let text = if self.sections.is_empty() {
+                "Arraste arquivos para cá\nou botão direito → Adicionar"
+            } else {
+                "Vazio\n(arraste itens para cá)"
+            };
+            ui.painter_at(area).text(
+                area.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(12.0),
+                Color32::from_white_alpha(110),
+            );
+            return out;
+        }
+
+        ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+            ScrollArea::vertical()
+                .id_salt(id.with(("itens", s)))
+                .auto_shrink(false)
+                // sem "arrastar para rolar": o arrasto fica para mover itens/muretas
+                .scroll_source(ScrollSource::SCROLL_BAR | ScrollSource::MOUSE_WHEEL)
+                .show(ui, |ui| {
+                    out.clip = ui.clip_rect();
+                    paint_list(ui, id, items, dragging, icons, &mut out);
+                });
+        });
+        out
+    }
+
+    // -----------------------------------------------------------------------
+    // Janelas
+    // -----------------------------------------------------------------------
 
     /// Janela "Novo/Editar comando". Retorna `true` se um item foi criado/alterado.
     fn command_window(&mut self, ctx: &egui::Context, id: Id, anchor: Pos2) -> bool {
@@ -510,18 +1083,93 @@ impl Fence {
             c.name = c.name.trim().to_owned();
             c.command = c.command.trim().to_owned();
             c.icon = c.icon.trim().to_owned();
-            match draft
-                .editing
-                .and_then(|i| self.items.get_mut(i))
-                .filter(|item| item.is_command())
-            {
-                Some(item) => item.set_command(c),
-                None => self.items.push(Item::from_command(c)),
+            match draft.editing {
+                // Se o item foi removido enquanto a janela estava aberta, não recria.
+                Some(uid) => {
+                    if let Some(item) = self.item_mut(uid).filter(|item| item.is_command()) {
+                        item.set_command(c);
+                    }
+                }
+                None => self.list_mut(draft.section).push(Item::from_command(c)),
             }
             return true;
         }
         if cancel || !open {
             self.command_draft = None;
+        }
+        false
+    }
+
+    /// Janela "Nova/Editar nota". Retorna `true` se um item foi criado/alterado.
+    fn note_window(&mut self, ctx: &egui::Context, id: Id, anchor: Pos2) -> bool {
+        let Some(draft) = &mut self.note_draft else { return false };
+        let editing = draft.editing.is_some();
+        let mut open = true;
+        let (mut save, mut cancel) = (false, false);
+
+        Window::new(if editing { "Editar nota" } else { "Nova nota" })
+            .id(id.with("janela_nota"))
+            .order(Order::Foreground)
+            .default_pos(anchor)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let note = &mut draft.note;
+                ui.add(
+                    TextEdit::multiline(&mut note.text)
+                        .hint_text("Escreva sua nota…")
+                        .desired_rows(6)
+                        .desired_width(NOTE_EDIT_W),
+                );
+                ui.add_space(6.0);
+                Grid::new(id.with("cores_nota"))
+                    .num_columns(4)
+                    .spacing([8.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Fundo:");
+                        color_edit_button_srgba(ui, &mut note.background, Alpha::OnlyBlend);
+                        ui.label("Texto:");
+                        color_edit_button_srgba(ui, &mut note.color, Alpha::OnlyBlend);
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ui.label("Prévia:");
+                note_preview(ui, note);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let valid = !note.text.trim().is_empty();
+                    let label = if editing { "Salvar" } else { "Adicionar" };
+                    if ui.add_enabled(valid, Button::new(label)).clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("Cores padrão").clicked() {
+                        let default = Note::default();
+                        note.background = default.background;
+                        note.color = default.color;
+                    }
+                });
+            });
+
+        if save {
+            let Some(draft) = self.note_draft.take() else { return false };
+            let mut note = draft.note;
+            note.text = note.text.trim_end().to_owned();
+            match draft.editing {
+                Some(uid) => {
+                    if let Some(item) = self.item_mut(uid) {
+                        item.note = Some(note);
+                    }
+                }
+                None => self.list_mut(draft.section).push(Item::from_note(note)),
+            }
+            return true;
+        }
+        if cancel || !open {
+            self.note_draft = None;
         }
         false
     }
@@ -574,149 +1222,275 @@ impl Fence {
         }
         false
     }
+}
 
-    /// Área dos itens. Retorna `true` se algum item foi removido.
-    fn items_area(&mut self, ui: &mut Ui, id: Id, area: Rect, icons: &mut IconCache) -> bool {
-        if self.items.is_empty() {
-            ui.painter_at(area).text(
-                area.center(),
-                Align2::CENTER_CENTER,
-                "Arraste arquivos para cá\nou botão direito → Adicionar",
-                FontId::proportional(12.0),
-                Color32::from_white_alpha(110),
-            );
-            return false;
+// ---------------------------------------------------------------------------
+// Desenho dos itens
+// ---------------------------------------------------------------------------
+
+/// Desenha uma lista: atalhos em grade, notas como cartões na largura toda.
+fn paint_list(
+    ui: &mut Ui,
+    id: Id,
+    items: &[Item],
+    dragging: Option<u64>,
+    icons: &mut IconCache,
+    out: &mut ListOutput,
+) {
+    let width = ui.available_width();
+    let galleys: Vec<Option<Arc<Galley>>> = items
+        .iter()
+        .map(|item| {
+            item.note
+                .as_ref()
+                .map(|note| note_galley(ui.painter(), note, width - 2.0 * NOTE_PAD, NOTE_MAX_ROWS))
+        })
+        .collect();
+    let (rects, height) = flow_layout(&galleys, width);
+    let (frame, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+
+    for ((item, rel), galley) in items.iter().zip(rects).zip(galleys) {
+        let cell = rel.translate(frame.min.to_vec2());
+        let uid = item.uid();
+        let ghost = dragging == Some(uid);
+        let resp = ui.interact(cell, id.with(("item", uid)), Sense::click_and_drag());
+        if resp.drag_started() {
+            out.request = Some(ItemRequest::StartDrag(uid));
         }
+        out.cells.push((cell, item.is_note()));
 
-        let mut request = None;
-        ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
-            ScrollArea::vertical()
-                .id_salt(id.with("itens"))
-                .auto_shrink(false)
-                // sem "arrastar para rolar": o arrasto fica para mover/redimensionar
-                .scroll_source(ScrollSource::SCROLL_BAR | ScrollSource::MOUSE_WHEEL)
-                .show(ui, |ui| request = self.grid(ui, id, icons));
-        });
-
-        match request {
-            Some(ItemRequest::Remove(index)) if index < self.items.len() => {
-                self.items.remove(index);
-                // mantém a janela de edição apontando para o item certo
-                if let Some(draft) = &mut self.command_draft {
-                    draft.editing = match draft.editing {
-                        Some(e) if e == index => None,
-                        Some(e) if e > index => Some(e - 1),
-                        other => other,
-                    };
-                }
-                true
-            }
-            Some(ItemRequest::Edit(index)) => {
-                if let Some(command) = self.items.get(index).and_then(Item::custom) {
-                    self.command_draft = Some(CommandDraft {
-                        editing: Some(index),
-                        command,
-                    });
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-
-    /// Desenha a grade e trata os cliques. Retorna o pedido feito no menu de um item.
-    fn grid(&self, ui: &mut Ui, id: Id, icons: &mut IconCache) -> Option<ItemRequest> {
-        let width = ui.available_width();
-        let cols = (((width + GAP) / (CELL.x + GAP)).floor() as usize).max(1);
-        let rows = self.items.len().div_ceil(cols);
-        let height = rows as f32 * (CELL.y + GAP) - GAP;
-        let (grid, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-
-        let ctx = ui.ctx().clone();
-        let icon_px = (ICON * ctx.pixels_per_point()).round() as u32;
-        let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        let mut request = None;
-
-        for (index, item) in self.items.iter().enumerate() {
-            let (row, col) = (index / cols, index % cols);
-            let cell = Rect::from_min_size(
-                grid.min + vec2(col as f32 * (CELL.x + GAP), row as f32 * (CELL.y + GAP)),
-                CELL,
-            );
-            let resp = ui.interact(cell, id.with(("item", index)), Sense::click());
-            let info = item.info();
-            let broken = matches!(info.target, Target::Broken);
+        // Nota
+        if let (Some(note), Some(galley)) = (&item.note, galley) {
+            let fade = if ghost { 0.35 } else { 1.0 };
+            let stroke = if resp.hovered() && dragging.is_none() {
+                Stroke::new(1.0, ACCENT)
+            } else {
+                Stroke::new(1.0, Color32::from_black_alpha(50))
+            };
             let painter = ui.painter();
-
-            // Destaque ao passar o mouse / pressionar.
-            if resp.is_pointer_button_down_on() {
-                painter.rect_filled(cell, CornerRadius::same(5), Color32::from_white_alpha(50));
-            } else if resp.hovered() {
-                painter.rect_filled(cell, CornerRadius::same(5), Color32::from_white_alpha(28));
-            }
-
-            // Ícone, mantendo a proporção.
-            let icon_center = pos2(cell.center().x, cell.top() + 6.0 + ICON / 2.0);
-            let texture = icons
-                .get(&ctx, &info.icon, icon_px)
-                .or_else(|| icons.get(&ctx, info.fallback_icon, icon_px));
-            if let Some((texture_id, size)) = texture {
-                let draw = size * (ICON / size.max_elem());
-                let tint = if broken { Color32::from_white_alpha(100) } else { Color32::WHITE };
-                painter.image(texture_id, Rect::from_center_size(icon_center, draw), full_uv, tint);
-            }
-
-            // Nome: até 2 linhas, centralizado, com "…" se passar.
-            let color = if broken { Color32::from_gray(150) } else { Color32::WHITE };
-            let mut job = LayoutJob::simple(
-                info.name.clone(),
-                FontId::proportional(LABEL_SIZE),
-                color,
-                CELL.x - 6.0,
+            painter.rect(
+                cell,
+                CornerRadius::same(5),
+                note.background.gamma_multiply(fade),
+                stroke,
+                StrokeKind::Inside,
             );
-            job.wrap.max_rows = 2;
-            job.halign = Align::Center;
-            let galley = painter.layout_job(job);
-            painter.galley(pos2(cell.center().x, icon_center.y + ICON / 2.0 + 4.0), galley, color);
-
-            // Clique abre. O 2º clique de um duplo clique é ignorado
-            // (quem tem o hábito do duplo clique não abre o app duas vezes).
-            if resp.clicked() && !resp.double_clicked() {
-                if let Err(e) = launcher::activate(item) {
-                    eprintln!("muralmuretas: não consegui abrir \"{}\": {e}", info.name);
-                }
+            let text_pos = cell.min + vec2(NOTE_PAD, NOTE_PAD);
+            if ghost {
+                painter.galley_with_override_text_color(text_pos, galley, note.color.gamma_multiply(fade));
+            } else {
+                painter.galley(text_pos, galley, note.color);
             }
 
+            if resp.double_clicked() {
+                out.request = Some(ItemRequest::EditNote(uid));
+            }
             resp.context_menu(|ui| {
-                if ui.add_enabled(!broken, Button::new("Abrir")).clicked() {
-                    if let Err(e) = launcher::activate(item) {
-                        eprintln!("muralmuretas: não consegui abrir \"{}\": {e}", info.name);
-                    }
+                if ui.button("Editar nota…").clicked() {
+                    out.request = Some(ItemRequest::EditNote(uid));
                     ui.close();
                 }
-                if item.is_command() {
-                    if ui.button("Editar comando…").clicked() {
-                        request = Some(ItemRequest::Edit(index));
-                        ui.close();
-                    }
-                } else if ui.button("Abrir local do arquivo").clicked() {
-                    if let Err(e) = launcher::open_location(item) {
-                        eprintln!("muralmuretas: não consegui abrir a pasta: {e}");
-                    }
+                if ui.button("Copiar texto").clicked() {
+                    ui.ctx().copy_text(note.text.clone());
                     ui.close();
                 }
                 ui.separator();
                 if ui.button("Remover da mureta").clicked() {
-                    request = Some(ItemRequest::Remove(index));
+                    out.request = Some(ItemRequest::Remove(uid));
                     ui.close();
                 }
             });
-            resp.on_hover_text(info.tooltip.as_str());
+            continue;
         }
 
-        request
+        // Atalho, pasta, arquivo ou comando
+        paint_icon(ui, item, cell, &resp, ghost, icons);
+        let info = item.info();
+        let broken = matches!(info.target, Target::Broken);
+
+        // Clique abre. O 2º clique de um duplo clique é ignorado
+        // (quem tem o hábito do duplo clique não abre o app duas vezes).
+        if resp.clicked() && !resp.double_clicked() {
+            if let Err(e) = launcher::activate(item) {
+                eprintln!("muralmuretas: não consegui abrir \"{}\": {e}", info.name);
+            }
+        }
+
+        resp.context_menu(|ui| {
+            if ui.add_enabled(!broken, Button::new("Abrir")).clicked() {
+                if let Err(e) = launcher::activate(item) {
+                    eprintln!("muralmuretas: não consegui abrir \"{}\": {e}", info.name);
+                }
+                ui.close();
+            }
+            if item.is_command() {
+                if ui.button("Editar comando…").clicked() {
+                    out.request = Some(ItemRequest::EditCommand(uid));
+                    ui.close();
+                }
+            } else if ui.button("Abrir local do arquivo").clicked() {
+                if let Err(e) = launcher::open_location(item) {
+                    eprintln!("muralmuretas: não consegui abrir a pasta: {e}");
+                }
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Remover da mureta").clicked() {
+                out.request = Some(ItemRequest::Remove(uid));
+                ui.close();
+            }
+        });
+        if dragging.is_none() {
+            resp.on_hover_text(info.tooltip.as_str());
+        }
     }
 }
+
+/// Posições relativas: atalhos fluem em linhas; cada nota ocupa uma linha inteira.
+fn flow_layout(galleys: &[Option<Arc<Galley>>], width: f32) -> (Vec<Rect>, f32) {
+    let mut rects = Vec::with_capacity(galleys.len());
+    let (mut x, mut y, mut row_h) = (0.0_f32, 0.0_f32, 0.0_f32);
+    for galley in galleys {
+        if let Some(g) = galley {
+            if row_h > 0.0 {
+                y += row_h + GAP;
+                x = 0.0;
+                row_h = 0.0;
+            }
+            let h = (g.size().y + 2.0 * NOTE_PAD).max(NOTE_MIN_H);
+            rects.push(Rect::from_min_size(pos2(0.0, y), vec2(width, h)));
+            y += h + GAP;
+        } else {
+            if row_h > 0.0 && x + CELL.x > width + 0.5 {
+                y += row_h + GAP;
+                x = 0.0;
+                row_h = 0.0;
+            }
+            rects.push(Rect::from_min_size(pos2(x, y), CELL));
+            x += CELL.x + GAP;
+            row_h = CELL.y;
+        }
+    }
+    let height = if row_h > 0.0 { y + row_h } else { (y - GAP).max(0.0) };
+    (rects, height)
+}
+
+fn paint_icon(ui: &Ui, item: &Item, cell: Rect, resp: &Response, ghost: bool, icons: &mut IconCache) {
+    let ctx = ui.ctx().clone();
+    let icon_px = (ICON * ctx.pixels_per_point()).round() as u32;
+    let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let info = item.info();
+    let broken = matches!(info.target, Target::Broken);
+    let fade = if ghost { 0.35 } else { 1.0 };
+    let painter = ui.painter();
+
+    // Destaque ao passar o mouse / pressionar.
+    if !ghost {
+        if resp.is_pointer_button_down_on() {
+            painter.rect_filled(cell, CornerRadius::same(5), Color32::from_white_alpha(50));
+        } else if resp.hovered() {
+            painter.rect_filled(cell, CornerRadius::same(5), Color32::from_white_alpha(28));
+        }
+    }
+
+    // Ícone, mantendo a proporção.
+    let icon_center = pos2(cell.center().x, cell.top() + 6.0 + ICON / 2.0);
+    let texture = icons
+        .get(&ctx, &info.icon, icon_px)
+        .or_else(|| icons.get(&ctx, info.fallback_icon, icon_px));
+    if let Some((texture_id, size)) = texture {
+        let draw = size * (ICON / size.max_elem());
+        let tint = if broken { Color32::from_white_alpha(100) } else { Color32::WHITE };
+        painter.image(
+            texture_id,
+            Rect::from_center_size(icon_center, draw),
+            full_uv,
+            tint.gamma_multiply(fade),
+        );
+    }
+
+    // Nome: até 2 linhas, centralizado, com "…" se passar.
+    let color = if broken { Color32::from_gray(150) } else { Color32::WHITE }.gamma_multiply(fade);
+    let mut job = LayoutJob::simple(
+        info.name.clone(),
+        FontId::proportional(LABEL_SIZE),
+        color,
+        CELL.x - 6.0,
+    );
+    job.wrap.max_rows = 2;
+    job.halign = Align::Center;
+    let galley = painter.layout_job(job);
+    painter.galley(pos2(cell.center().x, icon_center.y + ICON / 2.0 + 4.0), galley, color);
+}
+
+fn note_galley(painter: &Painter, note: &Note, wrap: f32, max_rows: usize) -> Arc<Galley> {
+    let (text, color) = if note.text.trim().is_empty() {
+        ("(nota vazia)".to_owned(), note.color.gamma_multiply(0.6))
+    } else {
+        (note.text.trim_end().to_owned(), note.color)
+    };
+    let mut job = LayoutJob::simple(text, FontId::proportional(NOTE_SIZE), color, wrap.max(10.0));
+    job.wrap.max_rows = max_rows;
+    painter.layout_job(job)
+}
+
+/// Prévia da nota na janela de edição.
+fn note_preview(ui: &mut Ui, note: &Note) {
+    let galley = note_galley(ui.painter(), note, NOTE_EDIT_W - 2.0 * NOTE_PAD, 4);
+    let size = vec2(NOTE_EDIT_W, (galley.size().y + 2.0 * NOTE_PAD).max(NOTE_MIN_H));
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(5), note.background);
+    painter.galley(rect.min + vec2(NOTE_PAD, NOTE_PAD), galley, note.color);
+}
+
+/// Posição em que o item arrastado entraria, pela posição do ponteiro.
+fn insertion_index(cells: &[(Rect, bool)], p: Pos2) -> usize {
+    cells
+        .iter()
+        .position(|&(r, note)| {
+            p.y < r.top()
+                || if note {
+                    p.y < r.center().y
+                } else {
+                    p.y <= r.bottom() && p.x < r.center().x
+                }
+        })
+        .unwrap_or(cells.len())
+}
+
+/// Linha rosa onde o item vai entrar: horizontal entre notas, vertical entre atalhos.
+fn paint_drop_marker(painter: &Painter, cells: &[(Rect, bool)], index: usize) {
+    let stroke = Stroke::new(2.0, ACCENT);
+    let (r, note, after) = match cells.get(index) {
+        Some(&(r, note)) => (r, note, false),
+        None => match cells.last() {
+            Some(&(r, note)) => (r, note, true),
+            None => return, // lista vazia: o contorno da coluna basta
+        },
+    };
+    if note {
+        let y = if after { r.bottom() + GAP / 2.0 } else { r.top() - GAP / 2.0 };
+        painter.hline(r.x_range(), y, stroke);
+    } else {
+        let x = if after { r.right() + GAP / 2.0 } else { r.left() - GAP / 2.0 };
+        painter.vline(x, r.y_range(), stroke);
+    }
+}
+
+/// Primeira linha não vazia, cortada em `max` caracteres.
+fn short(text: &str, max: usize) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if line.chars().count() > max {
+        format!("{}…", line.chars().take(max).collect::<String>())
+    } else {
+        line.to_owned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometria e cores
+// ---------------------------------------------------------------------------
 
 fn title_button(ui: &mut Ui, rect: Rect, id: Id, text: &str, tip: &str) -> Response {
     let resp = ui.interact(rect, id, Sense::click());
@@ -806,37 +1580,4 @@ fn brighten(c: Color32) -> Color32 {
     let [r, g, b, a] = c.to_srgba_unmultiplied();
     let a = (u16::from(a) * 9 / 4).min(255) as u8;
     Color32::from_rgba_unmultiplied(r, g, b, a)
-}
-
-/// `Color32` <-> "#RRGGBBAA" (sem pré-multiplicar, fácil de editar à mão).
-/// Também aceita "#RRGGBB" (opaco).
-mod hex_color {
-    use eframe::egui::Color32;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(color: &Color32, s: S) -> Result<S::Ok, S::Error> {
-        let [r, g, b, a] = color.to_srgba_unmultiplied();
-        s.serialize_str(&format!("#{r:02x}{g:02x}{b:02x}{a:02x}"))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Color32, D::Error> {
-        let text = String::deserialize(d)?;
-        parse(&text).ok_or_else(|| {
-            serde::de::Error::custom(format!(
-                "cor inválida \"{text}\" (use #RRGGBB ou #RRGGBBAA)"
-            ))
-        })
-    }
-
-    fn parse(text: &str) -> Option<Color32> {
-        let hex = text.trim().strip_prefix('#')?;
-        let byte = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
-        let (r, g, b) = (byte(0)?, byte(2)?, byte(4)?);
-        let a = match hex.len() {
-            6 => 255,
-            8 => byte(6)?,
-            _ => return None,
-        };
-        Some(Color32::from_rgba_unmultiplied(r, g, b, a))
-    }
 }
