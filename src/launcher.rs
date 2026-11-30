@@ -1,5 +1,5 @@
 //! Processos externos: abrir com `xdg-open`, executar a linha `Exec` de um
-//! `.desktop` e o seletor do zenity para adicionar itens.
+//! `.desktop`, comandos personalizados e o seletor do zenity.
 
 use std::ffi::OsStr;
 use std::io;
@@ -11,7 +11,11 @@ use std::thread;
 
 use crate::item::{Item, Pick, Target};
 
-/// Clique no item: abre a pasta/arquivo/URL ou executa o app.
+/// Roda o comando do usuário (`$1`) num `sh` filho e espera Enter no fim,
+/// para a saída não sumir quando o terminal fechar.
+const TERMINAL_SCRIPT: &str = r#"sh -c "$1"; printf '\n[Pressione Enter para fechar] '; read _"#;
+
+/// Clique no item: abre a pasta/arquivo/URL ou executa o app/comando.
 pub fn activate(item: &Item) -> io::Result<()> {
     let info = item.info();
     match &info.target {
@@ -25,18 +29,39 @@ pub fn activate(item: &Item) -> io::Result<()> {
             let args = exec_args(command, &info.name, &info.icon, &item.path);
             run(&args, *terminal, workdir.as_deref())
         }
+        Target::Shell { command, terminal } => run_shell(command, *terminal),
         Target::Broken => Err(io::Error::new(io::ErrorKind::NotFound, info.tooltip.clone())),
     }
 }
 
 /// Abre a pasta onde o item está.
 pub fn open_location(item: &Item) -> io::Result<()> {
+    if item.is_command() {
+        return Err(io::Error::other("comandos personalizados não têm pasta"));
+    }
     open(item.path.parent().unwrap_or(Path::new("/")))
 }
 
 pub fn open(target: impl AsRef<OsStr>) -> io::Result<()> {
     let mut cmd = Command::new("xdg-open");
     cmd.arg(target);
+    spawn(cmd)
+}
+
+/// `sh -c <comando>`, na pasta pessoal; opcionalmente num terminal.
+pub fn run_shell(command: &str, terminal: bool) -> io::Result<()> {
+    let mut cmd = if terminal {
+        let mut c = Command::new("x-terminal-emulator");
+        c.args(["-e", "sh", "-c", TERMINAL_SCRIPT, "sh", command]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    };
+    if let Some(home) = std::env::var_os("HOME") {
+        cmd.current_dir(home);
+    }
     spawn(cmd)
 }
 
