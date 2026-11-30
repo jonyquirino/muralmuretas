@@ -8,8 +8,11 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
-use eframe::egui::{self, Order, Rect, ViewportCommand, vec2};
+use eframe::egui::{self, Order, Pos2, Rect, ViewportCommand, pos2, vec2};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use x11rb::connection::Connection as _;
+use x11rb::protocol::xproto::ConnectionExt as _;
+use x11rb::rust_connection::RustConnection;
 
 use crate::config::Config;
 use crate::fence::{self, Action, Fence};
@@ -20,6 +23,8 @@ use crate::x11::{DesktopWindow, Geometry};
 
 pub struct MuralMuretasApp {
     x11: Option<DesktopWindow>,
+    /// Conexão extra só para saber onde está o ponteiro ao soltar arquivos.
+    pointer: Option<PointerQuery>,
     config: Config,
     config_path: Option<PathBuf>,
     /// Janela mapeada e com hints: só então a geometria é confiável.
@@ -41,8 +46,12 @@ impl MuralMuretasApp {
         let mut config = config_path.as_deref().map(Config::load).unwrap_or_default();
         fix_duplicate_ids(&mut config.fences);
 
+        let x11 = attach_x11(cc, work_area);
+        let pointer = x11.as_ref().and_then(|_| PointerQuery::connect());
+
         Self {
-            x11: attach_x11(cc, work_area),
+            x11,
+            pointer,
             config,
             config_path,
             ready: false,
@@ -114,6 +123,64 @@ impl MuralMuretasApp {
         ctx.request_repaint();
     }
 
+    /// Arquivos arrastados do Nemo: enquanto passam por cima, devolve a mureta
+    /// a destacar; ao soltar, adiciona os caminhos nela e salva.
+    fn handle_drops(&mut self, ctx: &egui::Context, bounds: Rect) -> Option<u64> {
+        let (hovering, dropped): (bool, Vec<PathBuf>) = ctx.input(|i| {
+            (
+                !i.raw.hovered_files.is_empty(),
+                i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect(),
+            )
+        });
+        if !hovering && dropped.is_empty() {
+            return None;
+        }
+        let target = self.fence_under_pointer(ctx, bounds);
+
+        if !dropped.is_empty() {
+            match target.and_then(|id| self.config.fences.iter_mut().find(|f| f.id == id)) {
+                Some(fence) => {
+                    if fence.add_paths(dropped) {
+                        self.save();
+                    }
+                }
+                None => eprintln!("muralmuretas: não sei em qual mureta soltar os arquivos"),
+            }
+            ctx.request_repaint();
+            return None;
+        }
+
+        // Durante o arrasto quase não chegam eventos: repinta para seguir o ponteiro.
+        ctx.request_repaint_after(Duration::from_millis(50));
+        target
+    }
+
+    /// Mureta mais próxima do ponteiro (0 = dentro dela). O X só entrega o
+    /// arrasto onde há região de entrada, então "mais próxima" cobre a borda.
+    fn fence_under_pointer(&self, ctx: &egui::Context, bounds: Rect) -> Option<u64> {
+        let pos = self
+            .pointer
+            .as_ref()
+            .and_then(|p| p.position(ctx.pixels_per_point()))
+            .or_else(|| ctx.input(|i| i.pointer.latest_pos()).map(|p| p + bounds.min.to_vec2()));
+        let Some(pos) = pos else {
+            // sem posição: só dá para acertar se houver uma mureta só
+            return match self.config.fences.as_slice() {
+                [only] => Some(only.id),
+                _ => None,
+            };
+        };
+        self.config
+            .fences
+            .iter()
+            .min_by(|a, b| {
+                a.rect()
+                    .distance_sq_to_pos(pos)
+                    .total_cmp(&b.rect().distance_sq_to_pos(pos))
+            })
+            .map(|f| f.id)
+    }
+
     /// Abre o zenity em outra thread (um seletor por vez).
     fn start_picker(&mut self, fence_id: u64, pick: Pick) {
         if self.picker.is_some() {
@@ -164,7 +231,7 @@ impl MuralMuretasApp {
         self.was_focused = focused;
     }
 
-    /// Região de entrada = muretas + menus/tooltips abertos.
+    /// Região de entrada = muretas + menus/tooltips/janelas abertos.
     fn update_input_region(&mut self, ctx: &egui::Context, bounds: Rect) {
         let Some(x11) = &self.x11 else { return };
         let offset = bounds.min.to_vec2();
@@ -232,11 +299,13 @@ impl eframe::App for MuralMuretasApp {
 
         self.icons.begin_frame();
         self.poll_picker(ctx);
+        let drop_target = self.handle_drops(ctx, bounds);
 
         let can_close = self.config.fences.len() > 1;
         let mut pending = None;
         for (index, fence) in self.config.fences.iter_mut().enumerate() {
-            let action = fence.show(ctx, bounds, can_close, &mut self.icons);
+            let drop_hover = drop_target == Some(fence.id);
+            let action = fence.show(ctx, bounds, can_close, drop_hover, &mut self.icons);
             if action != Action::None {
                 pending = Some((index, action));
             }
@@ -254,6 +323,29 @@ impl eframe::App for MuralMuretasApp {
             fence.commit_rename();
         }
         Self::save(self);
+    }
+}
+
+/// Durante um arrasto vindo de outro app o ponteiro fica "preso" à origem e
+/// a janela não recebe movimentos do mouse: pergunta a posição direto ao X.
+struct PointerQuery {
+    conn: RustConnection,
+    root: u32,
+}
+
+impl PointerQuery {
+    fn connect() -> Option<Self> {
+        let (conn, screen) = x11rb::connect(None)
+            .inspect_err(|e| eprintln!("muralmuretas: sem conexão extra com o X ({e})"))
+            .ok()?;
+        let root = conn.setup().roots.get(screen)?.root;
+        Some(Self { conn, root })
+    }
+
+    /// Posição do ponteiro em pontos, em coordenadas absolutas da tela.
+    fn position(&self, ppp: f32) -> Option<Pos2> {
+        let reply = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
+        Some(pos2(f32::from(reply.root_x) / ppp, f32::from(reply.root_y) / ppp))
     }
 }
 

@@ -1,4 +1,5 @@
-//! Estado salvo em `~/.config/muralmuretas/config.toml` (respeita `$XDG_CONFIG_HOME`).
+//! Estado salvo em `~/.config/muralmuretas/config.toml` (respeita `$XDG_CONFIG_HOME`)
+//! e o atalho de início automático em `~/.config/autostart/muralmuretas.desktop`.
 
 use std::fs;
 use std::io;
@@ -15,13 +16,17 @@ pub struct Config {
     pub fences: Vec<Fence>,
 }
 
+/// `$XDG_CONFIG_HOME` (se for absoluto) ou `~/.config`.
+pub fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+}
+
 impl Config {
     pub fn path() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(base.join("muralmuretas").join("config.toml"))
+        Some(config_dir()?.join("muralmuretas").join("config.toml"))
     }
 
     /// Arquivo ausente: começa vazio. Inválido: renomeia para
@@ -56,4 +61,90 @@ impl Config {
         fs::write(&tmp, text)?;
         fs::rename(&tmp, path)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Iniciar com o sistema
+// ---------------------------------------------------------------------------
+
+fn autostart_path() -> Option<PathBuf> {
+    Some(config_dir()?.join("autostart").join("muralmuretas.desktop"))
+}
+
+/// O atalho existe e não foi desativado (pelo "Aplicativos de inicialização"
+/// do Cinnamon, que grava `X-GNOME-Autostart-enabled=false`, ou `Hidden=true`).
+pub fn autostart_enabled() -> bool {
+    let Some(text) = autostart_path().and_then(|p| fs::read_to_string(p).ok()) else {
+        return false;
+    };
+    !text.lines().any(|line| {
+        let line: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+        line == "Hidden=true" || line == "X-GNOME-Autostart-enabled=false"
+    })
+}
+
+pub fn set_autostart(enable: bool) -> io::Result<()> {
+    let path = autostart_path().ok_or_else(|| io::Error::other("HOME não definido"))?;
+    if !enable {
+        return match fs::remove_file(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        };
+    }
+    let exec = exec_quote(&executable_path()?);
+    let text = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Mural Muretas\n\
+         Comment=Muretas para organizar atalhos e pastas no desktop\n\
+         Exec={exec}\n\
+         Icon=user-desktop\n\
+         Terminal=false\n\
+         X-GNOME-Autostart-enabled=true\n\
+         X-GNOME-Autostart-Delay=5\n"
+    );
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(&path, text)
+}
+
+/// AppImage: `$APPIMAGE` aponta para o arquivo .AppImage (o executável real
+/// fica num ponto de montagem temporário). Fora dele: o próprio executável.
+fn executable_path() -> io::Result<PathBuf> {
+    if let Ok(appimage) = std::env::var("APPIMAGE") {
+        if !appimage.is_empty() {
+            return Ok(PathBuf::from(appimage));
+        }
+    }
+    let exe = std::env::current_exe()?;
+    // Recompilado com o app aberto: o Linux devolve "…/muralmuretas (deleted)".
+    let fixed = exe
+        .to_str()
+        .and_then(|s| s.strip_suffix(" (deleted)"))
+        .map(PathBuf::from);
+    Ok(fixed.unwrap_or(exe))
+}
+
+/// Caminho no formato da chave `Exec`: entre aspas se tiver caracteres
+/// especiais, com `\` escapado para a chave e `%` dobrado.
+fn exec_quote(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let safe = text
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+,".contains(c));
+    let quoted = if safe {
+        text.into_owned()
+    } else {
+        let mut out = String::from("\"");
+        for c in text.chars() {
+            if matches!(c, '"' | '`' | '$' | '\\') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push('"');
+        out
+    };
+    quoted.replace('\\', "\\\\").replace('%', "%%")
 }

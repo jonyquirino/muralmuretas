@@ -1,11 +1,14 @@
-//! Itens de uma mureta: atalho `.desktop`, pasta, arquivo comum ou comando
-//! personalizado. Para atalhos/pastas/arquivos o TOML guarda só o caminho; nome,
-//! ícone e comando são lidos do disco na primeira vez que o item aparece.
+//! Itens de uma mureta: atalho `.desktop`, pasta, arquivo comum, comando
+//! personalizado ou nota de texto. Para atalhos/pastas/arquivos o TOML guarda só
+//! o caminho; nome, ícone e comando são lidos do disco na primeira vez que o item
+//! aparece. Notas guardam o texto e as duas cores.
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use eframe::egui::Color32;
 use freedesktop_desktop_entry::{DesktopEntry, get_languages_from_env};
 use serde::{Deserialize, Serialize};
 
@@ -26,9 +29,48 @@ pub struct CustomCommand {
     pub icon: String,
 }
 
+/// Nota de texto livre, com cor de fundo e de texto próprias.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Note {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default = "default_note_background", with = "crate::config::hex_color")]
+    pub background: Color32,
+    #[serde(default = "default_note_color", with = "crate::config::hex_color")]
+    pub color: Color32,
+}
+
+impl Default for Note {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            background: default_note_background(),
+            color: default_note_color(),
+        }
+    }
+}
+
+/// Rosa da identidade visual, quase opaco.
+fn default_note_background() -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 179, 174, 235)
+}
+
+/// Marrom bem escuro: legível sobre o rosa.
+fn default_note_color() -> Color32 {
+    Color32::from_rgb(43, 27, 26)
+}
+
+/// Identificador só em memória (não vai para o TOML): segue o item quando ele
+/// muda de posição, de seção ou de mureta.
+static NEXT_UID: AtomicU64 = AtomicU64::new(1);
+
+fn new_uid() -> u64 {
+    NEXT_UID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Item {
-    /// Atalho, pasta ou arquivo. Vazio nos comandos personalizados.
+    /// Atalho, pasta ou arquivo. Vazio nos comandos e nas notas.
     #[serde(default, skip_serializing_if = "is_empty_path")]
     pub path: PathBuf,
     /// Comando personalizado, executado com `sh -c`.
@@ -40,8 +82,13 @@ pub struct Item {
     pub terminal: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub icon: String,
+    /// Nota de texto. Fica por último (no TOML vira a subtabela `note`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<Note>,
     #[serde(skip)]
     info: OnceCell<ItemInfo>,
+    #[serde(skip, default = "new_uid")]
+    uid: u64,
 }
 
 /// O que acontece ao clicar no item.
@@ -80,7 +127,9 @@ impl Item {
             name: String::new(),
             terminal: false,
             icon: String::new(),
+            note: None,
             info: OnceCell::new(),
+            uid: new_uid(),
         }
     }
 
@@ -91,12 +140,35 @@ impl Item {
             name: c.name,
             terminal: c.terminal,
             icon: c.icon,
+            note: None,
             info: OnceCell::new(),
+            uid: new_uid(),
         }
+    }
+
+    pub fn from_note(note: Note) -> Self {
+        Self {
+            path: PathBuf::new(),
+            command: None,
+            name: String::new(),
+            terminal: false,
+            icon: String::new(),
+            note: Some(note),
+            info: OnceCell::new(),
+            uid: new_uid(),
+        }
+    }
+
+    pub fn uid(&self) -> u64 {
+        self.uid
     }
 
     pub fn is_command(&self) -> bool {
         self.command.is_some()
+    }
+
+    pub fn is_note(&self) -> bool {
+        self.note.is_some()
     }
 
     /// Dados do comando, se este item for um comando personalizado.
@@ -109,9 +181,11 @@ impl Item {
         })
     }
 
-    /// Troca o comando (e descarta nome/ícone já resolvidos).
+    /// Troca o comando (e descarta nome/ícone já resolvidos). Mantém o `uid`.
     pub fn set_command(&mut self, c: CustomCommand) {
+        let uid = self.uid;
         *self = Self::from_command(c);
+        self.uid = uid;
     }
 
     pub fn info(&self) -> &ItemInfo {

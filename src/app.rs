@@ -1,6 +1,7 @@
 //! Uma única janela transparente do tamanho da área de trabalho, presa ao
 //! desktop. Cada mureta é uma área do egui dentro dela, e a região de entrada
 //! (XShape) cobre só as muretas: fora delas o clique vai para o desktop do Nemo.
+//! Itens arrastados entre muretas são coordenados aqui (`dragging`).
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -8,14 +9,16 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
-use eframe::egui::{self, Order, Pos2, Rect, ViewportCommand, pos2, vec2};
+use eframe::egui::{
+    self, Color32, CursorIcon, Order, Pos2, Rect, Stroke, ViewportCommand, pos2, vec2,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 use crate::config::Config;
-use crate::fence::{self, Action, Fence};
+use crate::fence::{self, ACCENT, Action, Fence};
 use crate::icons::IconCache;
 use crate::item::Pick;
 use crate::launcher;
@@ -36,11 +39,13 @@ pub struct MuralMuretasApp {
     icons: IconCache,
     /// Seletor do zenity aberto: (id da mureta, resposta da thread).
     picker: Option<(u64, Receiver<Vec<PathBuf>>)>,
+    /// `uid` do item sendo arrastado (entre seções ou muretas).
+    dragging: Option<u64>,
 }
 
 impl MuralMuretasApp {
     pub fn new(cc: &eframe::CreationContext<'_>, work_area: Geometry) -> Self {
-        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        apply_theme(&cc.egui_ctx);
 
         let config_path = Config::path();
         let mut config = config_path.as_deref().map(Config::load).unwrap_or_default();
@@ -59,6 +64,7 @@ impl MuralMuretasApp {
             input_region: Vec::new(),
             icons: IconCache::new(),
             picker: None,
+            dragging: None,
         }
     }
 
@@ -118,13 +124,91 @@ impl MuralMuretasApp {
                 ctx.send_viewport_cmd(ViewportCommand::Close); // on_exit salva
                 return;
             }
+            Action::StartDrag(uid) => {
+                self.dragging = Some(uid);
+                ctx.request_repaint();
+                return;
+            }
+            Action::DropItem { section, index: at } => {
+                let Some(uid) = self.dragging.take() else { return };
+                if !self.move_item(uid, index, section, at) {
+                    ctx.request_repaint();
+                    return;
+                }
+            }
         }
         self.save();
         ctx.request_repaint();
     }
 
+    /// Move o item `uid` (de qualquer mureta) para a mureta `to_fence`, na seção
+    /// e posição dadas. Retorna `true` se algo mudou.
+    fn move_item(&mut self, uid: u64, to_fence: usize, section: usize, mut at: usize) -> bool {
+        if to_fence >= self.config.fences.len() {
+            return false;
+        }
+        let Some((from_fence, (from_section, from_index))) = self
+            .config
+            .fences
+            .iter()
+            .enumerate()
+            .find_map(|(i, f)| f.find(uid).map(|pos| (i, pos)))
+        else {
+            return false;
+        };
+        if from_fence == to_fence && from_section == section {
+            // A posição foi calculada com o item ainda na lista.
+            if from_index < at {
+                at -= 1;
+            }
+            if from_index == at {
+                return false;
+            }
+        }
+        let Some(item) = self.config.fences[from_fence].take_item(uid) else {
+            return false;
+        };
+        self.config.fences[to_fence].insert_item(section, at, item);
+        true
+    }
+
+    /// Termina o arrasto de item (soltou fora das muretas ou Esc) ou desenha
+    /// o rótulo que acompanha o ponteiro.
+    fn finish_item_drag(&mut self, ctx: &egui::Context) {
+        let Some(uid) = self.dragging else { return };
+        let (released, cancel, down) = ctx.input(|i| {
+            (
+                i.pointer.any_released(),
+                i.key_pressed(egui::Key::Escape),
+                i.pointer.any_down(),
+            )
+        });
+        if released || cancel || !down {
+            self.dragging = None;
+            ctx.request_repaint();
+            return;
+        }
+        ctx.set_cursor_icon(CursorIcon::Grabbing);
+
+        let Some(label) = self.config.fences.iter().find_map(|f| f.item_label(uid)) else {
+            return;
+        };
+        let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) else { return };
+        egui::Area::new(egui::Id::new("muralmuretas_arrasto"))
+            .order(Order::Tooltip)
+            .fixed_pos(pos + vec2(14.0, 12.0))
+            .interactable(false)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .stroke(Stroke::new(1.0, ACCENT))
+                    .show(ui, |ui| ui.label(label));
+            });
+    }
+
     /// Arquivos arrastados do Nemo: enquanto passam por cima, devolve a mureta
-    /// a destacar; ao soltar, adiciona os caminhos nela e salva.
+    /// a destacar; ao soltar, adiciona os caminhos nela (na seção sob o
+    /// ponteiro) e salva.
     fn handle_drops(&mut self, ctx: &egui::Context, bounds: Rect) -> Option<u64> {
         let (hovering, dropped): (bool, Vec<PathBuf>) = ctx.input(|i| {
             (
@@ -135,12 +219,13 @@ impl MuralMuretasApp {
         if !hovering && dropped.is_empty() {
             return None;
         }
-        let target = self.fence_under_pointer(ctx, bounds);
+        let pos = self.pointer_pos(ctx, bounds);
+        let target = self.fence_near(pos);
 
         if !dropped.is_empty() {
             match target.and_then(|id| self.config.fences.iter_mut().find(|f| f.id == id)) {
                 Some(fence) => {
-                    if fence.add_paths(dropped) {
+                    if fence.add_paths(dropped, pos) {
                         self.save();
                     }
                 }
@@ -155,14 +240,17 @@ impl MuralMuretasApp {
         target
     }
 
-    /// Mureta mais próxima do ponteiro (0 = dentro dela). O X só entrega o
-    /// arrasto onde há região de entrada, então "mais próxima" cobre a borda.
-    fn fence_under_pointer(&self, ctx: &egui::Context, bounds: Rect) -> Option<u64> {
-        let pos = self
-            .pointer
+    /// Posição do ponteiro em coordenadas absolutas (direto do X, se possível).
+    fn pointer_pos(&self, ctx: &egui::Context, bounds: Rect) -> Option<Pos2> {
+        self.pointer
             .as_ref()
             .and_then(|p| p.position(ctx.pixels_per_point()))
-            .or_else(|| ctx.input(|i| i.pointer.latest_pos()).map(|p| p + bounds.min.to_vec2()));
+            .or_else(|| ctx.input(|i| i.pointer.latest_pos()).map(|p| p + bounds.min.to_vec2()))
+    }
+
+    /// Mureta mais próxima da posição (0 = dentro dela). O X só entrega o
+    /// arrasto onde há região de entrada, então "mais próxima" cobre a borda.
+    fn fence_near(&self, pos: Option<Pos2>) -> Option<u64> {
         let Some(pos) = pos else {
             // sem posição: só dá para acertar se houver uma mureta só
             return match self.config.fences.as_slice() {
@@ -207,7 +295,7 @@ impl MuralMuretasApp {
         let Some(fence) = self.config.fences.iter_mut().find(|f| f.id == fence_id) else {
             return;
         };
-        if fence.add_paths(paths) {
+        if fence.add_paths(paths, None) {
             self.save();
             ctx.request_repaint();
         }
@@ -302,17 +390,23 @@ impl eframe::App for MuralMuretasApp {
         let drop_target = self.handle_drops(ctx, bounds);
 
         let can_close = self.config.fences.len() > 1;
-        let mut pending = None;
+        let dragging = self.dragging;
+        let mut pending: Option<(usize, Action)> = None;
         for (index, fence) in self.config.fences.iter_mut().enumerate() {
             let drop_hover = drop_target == Some(fence.id);
-            let action = fence.show(ctx, bounds, can_close, drop_hover, &mut self.icons);
-            if action != Action::None {
+            let action = fence.show(ctx, bounds, can_close, drop_hover, dragging, &mut self.icons);
+            if action == Action::None {
+                continue;
+            }
+            // "Changed" de outra mureta não pode apagar um pedido mais importante.
+            if pending.is_none() || action != Action::Changed {
                 pending = Some((index, action));
             }
         }
         if let Some((index, action)) = pending {
             self.handle(ctx, index, action, bounds);
         }
+        self.finish_item_drag(ctx);
 
         self.handle_focus_loss(ctx);
         self.update_input_region(ctx, bounds);
@@ -324,6 +418,21 @@ impl eframe::App for MuralMuretasApp {
         }
         Self::save(self);
     }
+}
+
+/// Tema escuro do egui com o rosa #ffb3ae no lugar de todos os azuis.
+fn apply_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    let mut visuals = egui::Visuals::dark();
+    // Seleção de texto / itens selecionados: rosa translúcido para o texto
+    // continuar legível; contorno e texto selecionado em rosa sólido.
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(255, 179, 174, 70);
+    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    // Links, cursor de texto e borda de widget pressionado/focado.
+    visuals.hyperlink_color = ACCENT;
+    visuals.text_cursor.stroke.color = ACCENT;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    ctx.set_visuals_of(egui::Theme::Dark, visuals);
 }
 
 /// Durante um arrasto vindo de outro app o ponteiro fica "preso" à origem e

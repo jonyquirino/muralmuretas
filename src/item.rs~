@@ -1,6 +1,6 @@
-//! Itens de uma mureta: atalho `.desktop`, pasta ou arquivo comum.
-//! No TOML fica só o caminho; nome, ícone e comando são lidos do disco na
-//! primeira vez que o item aparece e ficam guardados até o app fechar.
+//! Itens de uma mureta: atalho `.desktop`, pasta, arquivo comum ou comando
+//! personalizado. Para atalhos/pastas/arquivos o TOML guarda só o caminho; nome,
+//! ícone e comando são lidos do disco na primeira vez que o item aparece.
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -16,9 +16,30 @@ pub enum Pick {
     Folders,
 }
 
+/// Dados de um comando personalizado (usado pela janela de edição).
+#[derive(Clone, Default)]
+pub struct CustomCommand {
+    pub name: String,
+    pub command: String,
+    pub terminal: bool,
+    /// Nome no tema ou caminho; vazio = ícone padrão.
+    pub icon: String,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Item {
+    /// Atalho, pasta ou arquivo. Vazio nos comandos personalizados.
+    #[serde(default, skip_serializing_if = "is_empty_path")]
     pub path: PathBuf,
+    /// Comando personalizado, executado com `sh -c`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub terminal: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
     #[serde(skip)]
     info: OnceCell<ItemInfo>,
 }
@@ -31,11 +52,13 @@ pub enum Target {
         terminal: bool,
         workdir: Option<PathBuf>,
     },
+    /// Comando personalizado: `sh -c <command>`.
+    Shell { command: String, terminal: bool },
     /// Pasta ou arquivo comum: abre com `xdg-open`.
     Open(PathBuf),
     /// `.desktop` com `Type=Link`: abre a URL com `xdg-open`.
     Url(String),
-    /// Caminho sumiu ou `.desktop` inválido.
+    /// Caminho sumiu, `.desktop` inválido ou comando vazio.
     Broken,
 }
 
@@ -53,12 +76,89 @@ impl Item {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            command: None,
+            name: String::new(),
+            terminal: false,
+            icon: String::new(),
             info: OnceCell::new(),
         }
     }
 
+    pub fn from_command(c: CustomCommand) -> Self {
+        Self {
+            path: PathBuf::new(),
+            command: Some(c.command),
+            name: c.name,
+            terminal: c.terminal,
+            icon: c.icon,
+            info: OnceCell::new(),
+        }
+    }
+
+    pub fn is_command(&self) -> bool {
+        self.command.is_some()
+    }
+
+    /// Dados do comando, se este item for um comando personalizado.
+    pub fn custom(&self) -> Option<CustomCommand> {
+        Some(CustomCommand {
+            name: self.name.clone(),
+            command: self.command.clone()?,
+            terminal: self.terminal,
+            icon: self.icon.clone(),
+        })
+    }
+
+    /// Troca o comando (e descarta nome/ícone já resolvidos).
+    pub fn set_command(&mut self, c: CustomCommand) {
+        *self = Self::from_command(c);
+    }
+
     pub fn info(&self) -> &ItemInfo {
-        self.info.get_or_init(|| resolve(&self.path))
+        self.info.get_or_init(|| match &self.command {
+            Some(command) => command_info(&self.name, command, self.terminal, &self.icon),
+            None => resolve(&self.path),
+        })
+    }
+}
+
+fn is_empty_path(path: &Path) -> bool {
+    path.as_os_str().is_empty()
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn command_info(name: &str, command: &str, terminal: bool, icon: &str) -> ItemInfo {
+    let command = command.trim();
+    let name = match name.trim() {
+        "" => command.lines().next().unwrap_or("Comando").to_owned(),
+        n => n.to_owned(),
+    };
+    let fallback_icon = if terminal { "utilities-terminal" } else { "application-x-executable" };
+    let icon = match icon.trim() {
+        "" => fallback_icon.to_owned(),
+        i => match (i.strip_prefix("~/"), std::env::var_os("HOME")) {
+            (Some(rest), Some(home)) => PathBuf::from(home).join(rest).to_string_lossy().into_owned(),
+            _ => i.to_owned(),
+        },
+    };
+    let target = if command.is_empty() {
+        Target::Broken
+    } else {
+        Target::Shell {
+            command: command.to_owned(),
+            terminal,
+        }
+    };
+    let where_ = if terminal { " (no terminal)" } else { "" };
+    ItemInfo {
+        tooltip: format!("{name}{where_}\n$ {command}"),
+        name,
+        icon,
+        fallback_icon,
+        target,
     }
 }
 
